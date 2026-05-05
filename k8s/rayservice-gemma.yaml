@@ -1,0 +1,164 @@
+# RayService: Ray Serve + vLLM, exposing an OpenAI-compatible API.
+#
+# The serveConfigV2 string is parsed by the Ray Serve controller and used to
+# (re)deploy the application graph with zero downtime on update.
+#
+# The Ray head pod here doubles as the HTTP proxy (Ray Serve's HTTP server
+# runs on the head by default). We only need GPUs on the worker pool.
+
+apiVersion: ray.io/v1
+kind: RayService
+metadata:
+  name: gemma-serve
+  namespace: ray-system
+spec:
+  serveConfigV2: |
+    applications:
+      - name: gemma
+        import_path: serve_app:deployment
+        route_prefix: /
+        runtime_env:
+          env_vars:
+            MODEL_PATH: "/mnt/checkpoints/gemma-3-1b-dolly/merged"
+            SERVED_MODEL_NAME: "gemma-3-1b-dolly"
+            TENSOR_PARALLEL_SIZE: "1"
+            GPU_MEMORY_UTILIZATION: "0.85"
+            MAX_MODEL_LEN: "8192"
+        deployments:
+          - name: vllm-gemma
+            num_replicas: 1
+            max_ongoing_requests: 32
+            ray_actor_options:
+              num_gpus: 1
+              num_cpus: 4
+
+  rayClusterConfig:
+    rayVersion: "2.40.0"
+
+    # ===== Head =====
+    headGroupSpec:
+      rayStartParams:
+        dashboard-host: "0.0.0.0"
+        num-gpus: "0"
+      template:
+        metadata:
+          annotations:
+            gke-gcsfuse/volumes: "true"
+            gke-gcsfuse/cpu-limit: "1"
+            gke-gcsfuse/memory-limit: "2Gi"
+        spec:
+          serviceAccountName: ray-ksa
+          containers:
+            - name: ray-head
+              image: REGION-docker.pkg.dev/PROJECT_ID/ray-gke-demo/ray-serve:latest
+              imagePullPolicy: Always
+              env:
+                # Ray Serve picks up serve_app from this dir
+                - name: PYTHONPATH
+                  value: "/workspace"
+                - name: HUGGING_FACE_HUB_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: hf-token
+                      key: HUGGING_FACE_HUB_TOKEN
+              resources:
+                requests:
+                  cpu: "4"
+                  memory: "16Gi"
+                limits:
+                  cpu: "4"
+                  memory: "16Gi"
+              ports:
+                - containerPort: 6379
+                  name: gcs
+                - containerPort: 8265
+                  name: dashboard
+                - containerPort: 10001
+                  name: client
+                - containerPort: 8000
+                  name: serve
+              volumeMounts:
+                - name: checkpoints
+                  mountPath: /mnt/checkpoints
+                  readOnly: true
+          volumes:
+            - name: checkpoints
+              csi:
+                driver: gcsfuse.csi.storage.gke.io
+                readOnly: true
+                volumeAttributes:
+                  bucketName: BUCKET_NAME
+                  # File-cache + parallel download dramatically speed up
+                  # initial model load from GCS — see GKE GCSFuse perf docs.
+                  mountOptions: "implicit-dirs,file-cache:max-size-mb:-1,file-cache:enable-parallel-downloads:true"
+
+    # ===== Workers (GPU) =====
+    workerGroupSpecs:
+      - groupName: gpu-worker
+        replicas: 1
+        minReplicas: 1
+        maxReplicas: 2
+        rayStartParams:
+          num-gpus: "1"
+        template:
+          metadata:
+            annotations:
+              gke-gcsfuse/volumes: "true"
+              gke-gcsfuse/cpu-limit: "2"
+              gke-gcsfuse/memory-limit: "4Gi"
+              gke-gcsfuse/ephemeral-storage-limit: "20Gi"
+          spec:
+            serviceAccountName: ray-ksa
+            nodeSelector:
+              cloud.google.com/gke-accelerator: nvidia-rtx-pro-6000
+              ray-gke-demo/provisioning: SERVE_PROVISIONING_MODE
+            tolerations:
+              - key: nvidia.com/gpu
+                operator: Equal
+                value: present
+                effect: NoSchedule
+              - key: cloud.google.com/gke-spot
+                operator: Equal
+                value: "true"
+                effect: NoSchedule
+            containers:
+              - name: ray-worker
+                image: REGION-docker.pkg.dev/PROJECT_ID/ray-gke-demo/ray-serve:latest
+                imagePullPolicy: Always
+                env:
+                  - name: PYTHONPATH
+                    value: "/workspace"
+                  - name: HUGGING_FACE_HUB_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: hf-token
+                        key: HUGGING_FACE_HUB_TOKEN
+                  - name: VLLM_WORKER_MULTIPROC_METHOD
+                    value: "spawn"
+                resources:
+                  requests:
+                    cpu: "16"
+                    memory: "64Gi"
+                    nvidia.com/gpu: "1"
+                  limits:
+                    cpu: "32"
+                    memory: "120Gi"
+                    nvidia.com/gpu: "1"
+                volumeMounts:
+                  - name: checkpoints
+                    mountPath: /mnt/checkpoints
+                    readOnly: true
+                  - name: dshm
+                    mountPath: /dev/shm
+            volumes:
+              - name: checkpoints
+                csi:
+                  driver: gcsfuse.csi.storage.gke.io
+                  readOnly: true
+                  volumeAttributes:
+                    bucketName: BUCKET_NAME
+                    mountOptions: "implicit-dirs,file-cache:max-size-mb:-1,file-cache:enable-parallel-downloads:true"
+              - name: dshm
+                emptyDir:
+                  medium: Memory
+                  sizeLimit: 32Gi
